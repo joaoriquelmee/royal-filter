@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Royal Filter
 // @namespace    http://tampermonkey.net/
-// @version      1.5.1
-// @description  Filtro de turmas para o Letzplay - Royal Tênis Clube
+// @version      1.6.0
+// @description  Filtros, relatório de presença e exportação avançada de turmas - Royal Tênis Clube
 // @author       Riquelme
 // @match        https://letzplay.me/places/royal/schedules/by_day/*/*
 // @match        https://letzplay.me/places/royal/schedules/by_day/*
@@ -192,6 +192,15 @@
     };
 
     return apelidos[primeiro] || primeiro;
+  }
+
+  function abreviarProfessorExportacao(nomeCompleto) {
+    if (!nomeCompleto) return '';
+    const partes = String(nomeCompleto).trim().split(/\s+/);
+    const primeiro = partes[0] || '';
+    if (normalizarTexto(primeiro) === 'joao') return 'JP';
+    if (normalizarTexto(primeiro) === 'vitorino') return 'Birinha';
+    return primeiro;
   }
 
   function marginTopParaHora(marginTopPx) {
@@ -504,7 +513,7 @@
     const set = new Set();
 
     document.querySelectorAll('.schedule-event').forEach(ev => {
-      if (!ehAula(ev)) return;
+      if (!ehAula(ev) || !ehQuadraTenis(ev)) return;
 
       const prof = getProfessor(ev);
       if (prof) set.add(prof);
@@ -833,6 +842,549 @@
     });
   }
 
+
+  // ─── Exportação de turmas atualizadas ───────────────────────────
+
+  const CATEGORIAS_EXPORT_ADULTO = [
+    { id: 'zero', label: '6º Zero (Estreante do Zero)' },
+    { id: 'pratica', label: '6º Prática (Iniciante com Prática)' },
+    { id: '5', label: '5ª classe' },
+    { id: '4', label: '4ª classe' },
+    { id: '3', label: '3ª classe' },
+    { id: '2', label: '2ª classe' },
+    { id: '1', label: '1ª classe' }
+  ];
+
+  const CATEGORIAS_EXPORT_KIDS = [
+    { id: 'vermelha', label: 'Bola Vermelha' },
+    { id: 'laranja', label: 'Bola Laranja' },
+    { id: 'verde', label: 'Bola Verde' }
+  ];
+
+  function dataHojeRecife() {
+    const partes = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Recife', year: 'numeric', month: '2-digit', day: '2-digit'
+    }).formatToParts(new Date());
+    const valor = tipo => partes.find(p => p.type === tipo)?.value;
+    return `${valor('year')}-${valor('month')}-${valor('day')}`;
+  }
+
+  function adicionarDiasISO(dataISO, dias) {
+    const [ano, mes, dia] = dataISO.split('-').map(Number);
+    const data = new Date(Date.UTC(ano, mes - 1, dia + dias));
+    return `${data.getUTCFullYear()}-${String(data.getUTCMonth() + 1).padStart(2, '0')}-${String(data.getUTCDate()).padStart(2, '0')}`;
+  }
+
+  function diaSemanaISO(dataISO) {
+    const [ano, mes, dia] = dataISO.split('-').map(Number);
+    return new Date(Date.UTC(ano, mes - 1, dia)).getUTCDay();
+  }
+
+  function formatarDataCompleta(dataISO) {
+    const [ano, mes, dia] = dataISO.split('-').map(Number);
+    const data = new Date(Date.UTC(ano, mes - 1, dia));
+    const diaSemana = ['domingo', 'segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado'][data.getUTCDay()];
+    return `${diaSemana}, ${String(dia).padStart(2, '0')}/${String(mes).padStart(2, '0')}`;
+  }
+
+  function normalizarTexto(texto) {
+    return String(texto || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  }
+
+  function obterCategoriaExportacao(evento, modalidade) {
+    const tituloOriginal = evento.getAttribute('data-original-title') || '';
+    const titulo = normalizarTexto(tituloOriginal);
+
+    if (modalidade === 'kids') {
+      if (!titulo.includes('kids')) return null;
+      if (titulo.includes('vermelha')) return 'vermelha';
+      if (titulo.includes('laranja')) return 'laranja';
+      if (titulo.includes('verde')) return 'verde';
+      return null;
+    }
+
+    if (titulo.includes('kids') || titulo.includes('baby')) return null;
+    if (titulo.includes('6') || titulo.includes('estreante')) {
+      return titulo.includes('zero') ? 'zero' : 'pratica';
+    }
+    const match = titulo.match(/([1-5])\s*[°ºª]/);
+    return match ? match[1] : null;
+  }
+
+  function obterFaixaEtariaKids(evento) {
+    const titulo = evento.getAttribute('data-original-title') || '';
+    const conteudo = evento.querySelector('.schedule-event-content')?.textContent || '';
+    const texto = `${titulo} ${conteudo}`;
+    const intervalo = texto.match(/\b(\d{1,2})\s*(?:-|–|—|a|até)\s*(\d{1,2})\s*(?:anos?)?\b/i);
+    if (intervalo) return `${intervalo[1]}-${intervalo[2]} anos`;
+
+    const idade = texto.match(/\b(\d{1,2})\s*anos?\b/i);
+    if (idade) return `${idade[1]} anos`;
+
+    return 'Faixa etária não identificada';
+  }
+
+  function obterHorarioExportacao(evento) {
+    const hora = marginTopParaHora(evento.style.marginTop || evento.getAttribute('style')?.match(/margin-top:\s*([^;]+)/i)?.[1]);
+    if (hora !== null) return `${hora}h`;
+
+    const texto = evento.querySelector('.schedule-event-content')?.textContent || '';
+    const match = texto.match(/\b([0-2]?\d):([0-5]\d)\b/);
+    return match ? `${Number(match[1])}h${match[2] === '00' ? '' : `:${match[2]}`}` : null;
+  }
+
+  function obterQuadraExportacao(evento) {
+    const mapaQuadras = {
+      '9495': '01',
+      '9496': '02',
+      '9497': '03',
+      '15112': '04',
+      '15113': '05'
+    };
+    const numero = mapaQuadras[getCourtId(evento)];
+    return numero ? `quadra ${numero}` : 'quadra não identificada';
+  }
+
+  function obterVagasExportacao(evento, modalidade) {
+    const conteudo = evento.querySelector('.schedule-event-content');
+    if (!conteudo) return { vf: 0, vt: 0 };
+
+    if (modalidade === 'kids') {
+      const vagas = contarAlunosKids(conteudo, getLimiteKids(evento));
+      return { vf: vagas.vagasFixas, vt: vagas.vagasDia };
+    }
+
+    const vagas = contarAlunos(conteudo);
+    return { vf: vagas.vagasFixas, vt: vagas.vagasDia };
+  }
+
+  function listarDatasDeBusca(inicio, fim) {
+    const datas = [];
+    for (let data = inicio; data <= fim; data = adicionarDiasISO(data, 1)) {
+      if (diaSemanaISO(data) !== 0) datas.push(data);
+    }
+    return datas;
+  }
+
+  async function buscarAgendaDoDia(dataISO) {
+    const url = `${window.location.origin}/places/royal/schedules/by_day/${dataISO}`;
+    const resposta = await fetch(url, { credentials: 'same-origin' });
+    if (!resposta.ok) throw new Error(`HTTP ${resposta.status}`);
+    const html = await resposta.text();
+    return new DOMParser().parseFromString(html, 'text/html');
+  }
+
+  function coletarTurmasDaAgenda(doc, dataISO, modalidade, categoriasSelecionadas, modo, professorSelecionado, professoresSelecionados = [], periodos = [], tipoQuadra = 'todas') {
+    const resultados = [];
+    doc.querySelectorAll('.schedule-event').forEach(evento => {
+      if (!ehAula(evento) || !ehQuadraTenis(evento)) return;
+      if (evento.classList.contains('schedule-canceled') || evento.querySelector('.schedule-event-content.schedule-canceled')) return;
+
+      const categoria = obterCategoriaExportacao(evento, modalidade);
+      if (!categoria || !categoriasSelecionadas.includes(categoria)) return;
+
+      const professor = getProfessor(evento);
+      if (!professor) return;
+      if (modo === 'reposicao' && normalizarTexto(professor) !== normalizarTexto(professorSelecionado)) return;
+      if (modo === 'matricula' && professoresSelecionados.length && !professoresSelecionados.some(p => normalizarTexto(p) === normalizarTexto(professor))) return;
+
+      const horaNumero = Number((obterHorarioExportacao(evento) || '').match(/\d+/)?.[0] || 0);
+      if (periodos.length) {
+        const dentro = periodos.some(p =>
+          (p === 'manha' && horaNumero >= 6 && horaNumero <= 12) ||
+          (p === 'tarde' && horaNumero >= 13 && horaNumero <= 17) ||
+          (p === 'noite' && horaNumero >= 18 && horaNumero <= 22)
+        );
+        if (!dentro) return;
+      }
+      const tipo = getTipoQuadra(evento);
+      if (tipoQuadra !== 'todas' && tipo !== tipoQuadra) return;
+
+      const vagas = obterVagasExportacao(evento, modalidade);
+      const quantidade = modo === 'matricula' ? vagas.vf : vagas.vt;
+      // Matrícula mantém ocorrências sem VF para localizar a primeira disponibilidade futura.
+      if (modo === 'reposicao' && quantidade <= 0) return;
+
+      const horario = obterHorarioExportacao(evento);
+      if (!horario) return;
+
+      resultados.push({
+        data: dataISO,
+        dia: formatarDataCompleta(dataISO),
+        horario,
+        professor,
+        categoria,
+        faixaEtaria: modalidade === 'kids' ? obterFaixaEtariaKids(evento) : '',
+        quadra: obterQuadraExportacao(evento),
+        vagas: quantidade,
+        courtId: getCourtId(evento)
+      });
+    });
+    return resultados;
+  }
+
+  function consolidarTurmasMatricula(resultados) {
+    const mapa = new Map();
+
+    const ordenados = [...resultados].sort((a, b) => a.data.localeCompare(b.data));
+    ordenados.forEach(r => {
+      const dia = diaSemanaISO(r.data);
+      const chave = [
+        dia,
+        normalizarTexto(r.horario),
+        normalizarTexto(r.quadra),
+        normalizarTexto(r.professor),
+        r.categoria,
+        normalizarTexto(r.faixaEtaria || '')
+      ].join('|');
+
+      let grupo = mapa.get(chave);
+      if (!grupo) {
+        grupo = {
+          primeiraOcorrencia: r.data,
+          primeiraDisponibilidade: null,
+          registroDisponivel: null
+        };
+        mapa.set(chave, grupo);
+      }
+
+      if (r.vagas > 0 && !grupo.primeiraDisponibilidade) {
+        grupo.primeiraDisponibilidade = r.data;
+        grupo.registroDisponivel = { ...r };
+      }
+    });
+
+    const consolidados = [];
+    mapa.forEach(grupo => {
+      // Não exporta horários que não tiveram vaga fixa em nenhuma data consultada.
+      if (!grupo.registroDisponivel) return;
+      const item = { ...grupo.registroDisponivel };
+      item.disponivelAPartir = grupo.primeiraDisponibilidade > grupo.primeiraOcorrencia
+        ? grupo.primeiraDisponibilidade
+        : null;
+      consolidados.push(item);
+    });
+
+    return consolidados;
+  }
+
+  function gerarTextoTurmasExportadas(resultados, modalidade, modo, categoriasSelecionadas, inicio, fim, professoresTitulo = []) {
+    const mapaCategorias = modalidade === 'kids' ? CATEGORIAS_EXPORT_KIDS : CATEGORIAS_EXPORT_ADULTO;
+    const categorias = mapaCategorias.filter(c => categoriasSelecionadas.includes(c.id));
+    const modalidadeLabel = modalidade === 'kids' ? 'Tênis Kids' : 'Tênis Adulto';
+    const tipoBusca = modo === 'matricula' ? 'Turmas para Matrícula' : 'Turmas para Reposição';
+    const dias = [
+      { id: 1, label: 'Segundas-feiras' }, { id: 2, label: 'Terças-feiras' },
+      { id: 3, label: 'Quartas-feiras' }, { id: 4, label: 'Quintas-feiras' },
+      { id: 5, label: 'Sextas-feiras' }, { id: 6, label: 'Sábados' }
+    ];
+    const professores = professoresTitulo.map(abreviarProfessorExportacao);
+    const resultadosExibicao = modo === 'matricula' ? consolidarTurmasMatricula(resultados) : resultados;
+
+    let texto = `*${tipoBusca} — ${modalidadeLabel}*\n`;
+    texto += `*Nível: ${categorias.map(c => c.label).join(', ')}*\n`;
+    if (professores.length) texto += `*Professor${professores.length > 1 ? 'es' : ''}: ${professores.join(', ')}*\n`;
+    if (modo === 'reposicao') {
+      texto += `Período: ${inicio.split('-').reverse().join('/')} a ${fim.split('-').reverse().join('/')}\n`;
+      texto += 'Obs: Vagas para reposição\n';
+    } else {
+      texto += 'Obs: Vagas para matrícula\n';
+    }
+    if (!resultadosExibicao.length) return texto + '\n_Nenhuma turma encontrada com os filtros selecionados._';
+
+    categorias.forEach(cat => {
+      const itensCategoria = resultadosExibicao.filter(r => r.categoria === cat.id);
+      if (!itensCategoria.length) return;
+      if (modalidade === 'kids') texto += `\n*${cat.label}*\n`;
+      const grupos = modalidade === 'kids' && modo === 'matricula'
+        ? [...new Set(itensCategoria.map(r => r.faixaEtaria))].sort((a,b) => a.localeCompare(b,'pt-BR',{numeric:true})).map(faixa => ({label:faixa,itens:itensCategoria.filter(r => r.faixaEtaria === faixa)}))
+        : [{label:'',itens:itensCategoria}];
+      grupos.forEach(grupo => {
+        if (grupo.label) texto += `\n*${grupo.label}*\n`;
+        dias.forEach(dia => {
+          const doDia = grupo.itens.filter(r => diaSemanaISO(r.data) === dia.id)
+            .sort((a,b) => a.data.localeCompare(b.data) || horaParaNumero(a.horario)-horaParaNumero(b.horario));
+          if (!doDia.length) return;
+          texto += `\n*${dia.label}*\n`;
+          doDia.forEach(r => {
+            const data = r.data.split('-').reverse().slice(0,2).join('/');
+            const quadraMatch = String(r.quadra).match(/(?:quadra\s*)?(\d{1,2})/i);
+            const quadra = quadraMatch ? String(Number(quadraMatch[1])).padStart(2,'0') : r.quadra;
+            let linha = '';
+            if (modo === 'reposicao') linha += `Data: *${data}* - `;
+            else if (r.disponivelAPartir) linha += `Disponível a partir de *${r.disponivelAPartir.split('-').reverse().slice(0,2).join('/')}* - `;
+            linha += `Horário: *${r.horario}* - Quadra: *${quadra}* - *Vagas*: ${r.vagas}`;
+            if (modalidade === 'kids' && r.faixaEtaria) linha += ` - *${r.faixaEtaria}*`;
+            if (modo === 'matricula' && !professoresTitulo.length) linha += ` - *Prof*: ${abreviarProfessorExportacao(r.professor)}`;
+            texto += linha + '\n';
+          });
+        });
+      });
+    });
+    texto += '\n_Disponibilidades sujeitas a alteração a qualquer momento._';
+    return texto.trim();
+  }
+
+  function horaParaNumero(valor) {
+    const m = String(valor || '').match(/(\d{1,2})/);
+    return m ? Number(m[1]) : 99;
+  }
+
+  function criarControlesExportacao() {
+    const hoje = dataHojeRecife();
+    const fimMaximo = adicionarDiasISO(hoje, 10);
+    const painel = document.getElementById('rf-export-area');
+    if (!painel) return;
+
+    let dataFimSelecionada = fimMaximo;
+    const [anoHoje, mesHoje] = hoje.split('-').map(Number);
+    let anoMesCalendario = { ano: anoHoje, mes: mesHoje - 1 };
+
+    const modo = document.getElementById('rf-export-modo');
+    const modalidade = document.getElementById('rf-export-modalidade');
+    const profWrap = document.getElementById('rf-export-prof-wrap');
+    const profInput = document.getElementById('rf-export-professor');
+    const categoriasWrap = document.getElementById('rf-export-categorias');
+    const listaProfessores = document.getElementById('rf-export-lista-profs');
+    const professoresTenis = coletarProfessores();
+
+    document.getElementById('rf-export-data-inicio').textContent = hoje.split('-').reverse().join('/');
+    document.getElementById('rf-export-data-fim-label').textContent = dataFimSelecionada.split('-').reverse().join('/');
+
+    function montarCalendario() {
+      const nomesMeses = ['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
+      const dias = ['D','S','T','Q','Q','S','S'];
+      const container = document.getElementById('rf-cal-dias');
+      const { ano, mes } = anoMesCalendario;
+      document.getElementById('rf-cal-mes').textContent = `${nomesMeses[mes]} ${ano}`;
+      container.innerHTML = '';
+      dias.forEach(d => {
+        const el = document.createElement('span');
+        el.textContent = d;
+        el.style.cssText = 'font-size:9px;color:#9fb0bd;padding:3px 0;font-weight:bold';
+        container.appendChild(el);
+      });
+      const primeiroDia = new Date(Date.UTC(ano, mes, 1)).getUTCDay();
+      const totalDias = new Date(Date.UTC(ano, mes + 1, 0)).getUTCDate();
+      for (let i = 0; i < primeiroDia; i++) container.appendChild(document.createElement('span'));
+      for (let dia = 1; dia <= totalDias; dia++) {
+        const iso = `${ano}-${String(mes + 1).padStart(2,'0')}-${String(dia).padStart(2,'0')}`;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = dia;
+        const invalida = iso < hoje || iso > fimMaximo;
+        const selecionada = iso === dataFimSelecionada;
+        btn.disabled = invalida;
+        btn.style.cssText = `border:0;border-radius:50%;width:100%;max-width:25px;aspect-ratio:1;height:auto;margin:auto;padding:0;font-size:10px;box-sizing:border-box;cursor:${invalida?'not-allowed':'pointer'};background:${selecionada?'#2980b9':'transparent'};color:${selecionada?'#fff':invalida?'#7b4a4a':'#ecf0f1'};opacity:${invalida?'.45':'1'};font-weight:${selecionada?'bold':'normal'};`;
+        if (!invalida) btn.addEventListener('click', () => {
+          dataFimSelecionada = iso;
+          document.getElementById('rf-export-data-fim-label').textContent = iso.split('-').reverse().join('/');
+          montarCalendario();
+          const cal = document.getElementById('rf-export-calendario');
+          cal.style.display = 'none';
+          document.getElementById('rf-export-cal-toggle').textContent = '📅 Alterar data final';
+        });
+        container.appendChild(btn);
+      }
+      document.getElementById('rf-cal-anterior').disabled = ano === anoHoje && mes <= mesHoje - 1;
+      document.getElementById('rf-cal-proximo').disabled = `${ano}-${String(mes+1).padStart(2,'0')}` >= fimMaximo.slice(0,7);
+    }
+    document.getElementById('rf-cal-anterior').addEventListener('click', () => {
+      if (anoMesCalendario.ano === anoHoje && anoMesCalendario.mes <= mesHoje - 1) return;
+      anoMesCalendario.mes--;
+      if (anoMesCalendario.mes < 0) { anoMesCalendario.mes = 11; anoMesCalendario.ano--; }
+      montarCalendario();
+    });
+    document.getElementById('rf-cal-proximo').addEventListener('click', () => {
+      const maxAno = Number(fimMaximo.slice(0,4)), maxMes = Number(fimMaximo.slice(5,7))-1;
+      if (anoMesCalendario.ano > maxAno || (anoMesCalendario.ano === maxAno && anoMesCalendario.mes >= maxMes)) return;
+      anoMesCalendario.mes++;
+      if (anoMesCalendario.mes > 11) { anoMesCalendario.mes = 0; anoMesCalendario.ano++; }
+      montarCalendario();
+    });
+    montarCalendario();
+    const calendario = document.getElementById('rf-export-calendario');
+    calendario.style.display = 'none';
+    document.getElementById('rf-export-cal-toggle').addEventListener('click', () => {
+      const aberto = calendario.style.display !== 'none';
+      calendario.style.display = aberto ? 'none' : 'block';
+      document.getElementById('rf-export-cal-toggle').textContent = aberto ? '📅 Alterar data final' : '✖ Fechar calendário';
+    });
+
+    professoresTenis.forEach(nome => {
+      const option = document.createElement('option');
+      option.value = nome;
+      document.getElementById('rf-export-professores-lista').appendChild(option);
+      const label = document.createElement('label');
+      label.style.cssText = 'display:flex;align-items:center;gap:5px;margin:3px 0;color:#ecf0f1';
+      const chk = document.createElement('input');
+      chk.type = 'checkbox'; chk.className = 'rf-export-prof-check'; chk.value = nome; chk.style.accentColor = '#27ae60';
+      const span = document.createElement('span'); span.textContent = nome;
+      label.append(chk, span); listaProfessores.appendChild(label);
+    });
+
+    function atualizarControles() {
+      const kids = modalidade.value === 'kids';
+      const reposicao = modo.value === 'reposicao';
+      profWrap.style.display = reposicao ? 'block' : 'none';
+      document.getElementById('rf-export-prof-matricula').style.display = reposicao ? 'none' : 'block';
+      const profLabel = profWrap.querySelector('label');
+      if (profLabel) profLabel.textContent = 'Professor (obrigatório para reposição)';
+      categoriasWrap.innerHTML = '';
+      const lista = kids ? CATEGORIAS_EXPORT_KIDS : CATEGORIAS_EXPORT_ADULTO;
+      lista.forEach(cat => {
+        const label = document.createElement('label');
+        label.style.cssText = 'display:inline-flex;align-items:center;gap:5px;margin:3px 8px 3px 0;font-size:11px;cursor:pointer;';
+        const chk = document.createElement('input');
+        chk.type = 'checkbox'; chk.className = 'rf-export-cat'; chk.value = cat.id; chk.checked = false; chk.style.accentColor = '#27ae60';
+        chk.addEventListener('change', () => {
+          if (chk.checked) categoriasWrap.querySelectorAll('.rf-export-cat').forEach(outro => { if (outro !== chk) outro.checked = false; });
+        });
+        const span = document.createElement('span'); span.textContent = cat.label;
+        label.append(chk, span); categoriasWrap.appendChild(label);
+      });
+      document.getElementById('rf-export-vaga-info').textContent = reposicao
+        ? 'Busca VT do professor selecionado, incluindo alunos faltantes.'
+        : 'Busca turmas com vagas fixas (VF) para matrícula.';
+    }
+    modo.addEventListener('change', atualizarControles);
+    modalidade.addEventListener('change', atualizarControles);
+    atualizarControles();
+
+    const todos = document.getElementById('rf-export-todos-profs');
+    const selecionar = document.getElementById('rf-export-selecionar-profs');
+    todos.addEventListener('change', () => {
+      if (todos.checked) { selecionar.checked = false; listaProfessores.style.display = 'none'; }
+      else { selecionar.checked = true; listaProfessores.style.display = 'block'; }
+    });
+    selecionar.addEventListener('change', () => {
+      if (selecionar.checked) { todos.checked = false; listaProfessores.style.display = 'block'; }
+      else { todos.checked = true; listaProfessores.style.display = 'none'; }
+    });
+
+    const horarioTodos = document.getElementById('rf-horario-todos');
+    const faixas = document.getElementById('rf-horarios-faixas');
+    horarioTodos.addEventListener('change', () => {
+      faixas.style.display = horarioTodos.checked ? 'none' : 'block';
+      if (horarioTodos.checked) document.querySelectorAll('.rf-export-periodo').forEach(c => c.checked = false);
+    });
+    document.querySelectorAll('.rf-export-periodo').forEach(c => c.addEventListener('change', () => {
+      const algum = [...document.querySelectorAll('.rf-export-periodo')].some(x => x.checked);
+      horarioTodos.checked = !algum;
+      faixas.style.display = 'block';
+    }));
+
+    document.getElementById('rf-export-toggle').addEventListener('click', () => {
+      const aberto = painel.style.display !== 'none';
+      painel.style.display = aberto ? 'none' : 'block';
+      document.getElementById('rf-export-toggle-arrow').textContent = aberto ? '▼' : '▲';
+    });
+
+    document.getElementById('rf-btn-exportar-buscar').addEventListener('click', executarBuscaExportacao);
+    document.getElementById('rf-btn-exportar-copiar').addEventListener('click', copiarTextoExportacao);
+  }
+
+  async function executarBuscaExportacao() {
+    const btn = document.getElementById('rf-btn-exportar-buscar');
+    const status = document.getElementById('rf-export-status');
+    const textarea = document.getElementById('rf-export-resultado');
+    const btnCopiar = document.getElementById('rf-btn-exportar-copiar');
+    const modo = document.getElementById('rf-export-modo').value;
+    const modalidade = document.getElementById('rf-export-modalidade').value;
+    const professor = document.getElementById('rf-export-professor').value.trim();
+    const hoje = dataHojeRecife();
+    const fimTexto = document.getElementById('rf-export-data-fim-label').textContent;
+    const fim = fimTexto.split('/').reverse().join('-');
+    const categorias = Array.from(document.querySelectorAll('.rf-export-cat:checked')).map(el => el.value);
+    const professoresSelecionados = modo === 'matricula' && document.getElementById('rf-export-selecionar-profs').checked
+      ? Array.from(document.querySelectorAll('.rf-export-prof-check:checked')).map(el => el.value)
+      : [];
+    const periodos = document.getElementById('rf-horario-todos').checked
+      ? []
+      : Array.from(document.querySelectorAll('.rf-export-periodo:checked')).map(el => el.value);
+    const tipoQuadra = document.querySelector('input[name="rf-export-quadra"]:checked')?.value || 'todas';
+
+    if (modo === 'reposicao' && !professor) {
+      status.textContent = 'Selecione/informe o professor para buscar reposições.';
+      status.style.color = '#ffb347'; return;
+    }
+    if (modo === 'matricula' && document.getElementById('rf-export-selecionar-profs').checked && !professoresSelecionados.length) {
+      status.textContent = 'Selecione pelo menos um professor ou marque Todos os professores.';
+      status.style.color = '#ffb347'; return;
+    }
+    if (categorias.length !== 1) {
+      status.textContent = 'Selecione exatamente uma categoria.';
+      status.style.color = '#ffb347'; return;
+    }
+    if (!fim || fim < hoje || fim > adicionarDiasISO(hoje, 10)) {
+      status.textContent = 'A data final deve estar entre hoje e os próximos 10 dias.';
+      status.style.color = '#ffb347'; return;
+    }
+    if (!document.getElementById('rf-horario-todos').checked && !periodos.length) {
+      status.textContent = 'Selecione ao menos uma faixa de horário ou marque Todos.';
+      status.style.color = '#ffb347'; return;
+    }
+
+    const datas = listarDatasDeBusca(hoje, fim);
+    if (!datas.length) {
+      status.textContent = 'O período selecionado não contém dias de segunda a sábado.';
+      status.style.color = '#ffb347'; return;
+    }
+
+    btn.disabled = true; btn.style.opacity = '0.6'; btn.textContent = 'Buscando...';
+    btnCopiar.style.display = 'none'; textarea.value = '';
+    const barraWrap = document.getElementById('rf-export-progresso-wrap');
+    const barra = document.getElementById('rf-export-progresso-barra');
+    const percentual = document.getElementById('rf-export-progresso-percentual');
+    const contador = document.getElementById('rf-export-progresso-contador');
+    barraWrap.style.display = 'block'; barra.style.width = '0%'; percentual.textContent = '0%'; contador.textContent = `0 de ${datas.length} dias consultados`;
+    const resultados = []; const erros = [];
+    let processados = 0;
+    try {
+      for (let i = 0; i < datas.length; i++) {
+        const data = datas[i];
+        try {
+          const doc = await buscarAgendaDoDia(data);
+          resultados.push(...coletarTurmasDaAgenda(doc, data, modalidade, categorias, modo, professor, professoresSelecionados, periodos, tipoQuadra));
+        } catch (erro) {
+          erros.push(`${data.split('-').reverse().join('/')}: ${erro.message}`);
+        } finally {
+          processados++;
+          const pct = Math.round((processados / datas.length) * 100);
+          barra.style.width = `${pct}%`; percentual.textContent = `${pct}%`;
+          contador.textContent = `${processados} de ${datas.length} dias consultados`;
+        }
+      }
+      const profsTitulo = modo === 'reposicao' ? [professor]
+        : professoresSelecionados.length ? professoresSelecionados : [];
+      const texto = gerarTextoTurmasExportadas(resultados, modalidade, modo, categorias, hoje, fim, profsTitulo);
+      textarea.value = texto; textarea.style.display = 'block'; btnCopiar.style.display = 'block';
+      status.style.color = erros.length ? '#ffb347' : '#7ee2a8';
+      status.textContent = `${resultados.length} turma(s) encontrada(s). ${datas.length - erros.length}/${datas.length} dias consultados.` +
+        (erros.length ? ` Falhas: ${erros.join(' | ')}` : '');
+    } catch (erro) {
+      status.style.color = '#ff7675'; status.textContent = `Erro na busca: ${erro.message}`;
+    } finally {
+      btn.disabled = false; btn.style.opacity = '1'; btn.textContent = '🔎 Buscar turmas';
+    }
+  }
+
+  async function copiarTextoExportacao() {
+    const textarea = document.getElementById('rf-export-resultado');
+    const btn = document.getElementById('rf-btn-exportar-copiar');
+    if (!textarea || !textarea.value) return;
+
+    try {
+      await navigator.clipboard.writeText(textarea.value);
+    } catch (_) {
+      textarea.focus();
+      textarea.select();
+      document.execCommand('copy');
+    }
+    btn.textContent = '✅ Copiado!';
+    setTimeout(() => { btn.textContent = '📋 Copiar resultado'; }, 1500);
+  }
+
   const LOGO_URL =
     'https://raw.githubusercontent.com/joaoriquelmee/royal-filter/main/assets/royal-filter-icon.png';
 
@@ -1028,6 +1580,85 @@
 
         <hr style="border-color:rgba(255,255,255,0.1);margin:12px 0">
 
+        <hr style="border-color:rgba(255,255,255,0.1);margin:12px 0">
+
+        <button id="rf-export-toggle" type="button" style="width:100%;display:flex;align-items:center;justify-content:space-between;padding:8px 9px;background:#26394b;border:1px solid #3d5a73;border-radius:7px;color:#ecf0f1;cursor:pointer;font-size:11px;font-weight:700;margin:10px 0">
+          <span>🔎 Exportar Turmas Atualizadas</span><span id="rf-export-toggle-arrow">▼</span>
+        </button>
+        <div id="rf-export-area" style="display:none;background:#172838;border:1px solid #3d5a73;border-radius:8px;padding:9px;margin-bottom:10px">
+          <label style="display:block;font-size:11px;margin-bottom:4px;color:#dce6ed">Tipo de busca</label>
+          <select id="rf-export-modo" style="width:100%;box-sizing:border-box;padding:6px;background:#0f1c29;color:#ecf0f1;border:1px solid #3d5a73;border-radius:5px;margin-bottom:8px;font-size:11px">
+            <option value="matricula">🟢 Turmas para Matrícula</option>
+            <option value="reposicao">🟠 Turmas para Reposição</option>
+          </select>
+
+          <label style="display:block;font-size:11px;margin-bottom:4px;color:#dce6ed">Modalidade</label>
+          <select id="rf-export-modalidade" style="width:100%;box-sizing:border-box;padding:6px;background:#0f1c29;color:#ecf0f1;border:1px solid #3d5a73;border-radius:5px;margin-bottom:8px;font-size:11px">
+            <option value="adulto">Tênis Adulto</option>
+            <option value="kids">Tênis Kids</option>
+          </select>
+
+          <div id="rf-export-prof-wrap" style="display:none;margin-bottom:8px">
+            <label for="rf-export-professor" style="display:block;font-size:11px;margin-bottom:4px;color:#dce6ed">Professor (obrigatório para reposição)</label>
+            <input id="rf-export-professor" list="rf-export-professores-lista" type="text" placeholder="Digite ou selecione o professor" style="width:100%;max-width:100%;height:29px;box-sizing:border-box;padding:5px 7px;background:#0f1c29;color:#ecf0f1;border:1px solid #3d5a73;border-radius:5px;font-size:10px">
+            <datalist id="rf-export-professores-lista"></datalist>
+          </div>
+
+          <div id="rf-export-prof-matricula" style="margin-bottom:8px">
+            <label style="display:flex;align-items:center;gap:6px;font-size:11px;margin:4px 0;color:#dce6ed">
+              <input id="rf-export-todos-profs" type="checkbox" checked style="accent-color:#27ae60"> Todos os professores
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:11px;margin:4px 0;color:#dce6ed">
+              <input id="rf-export-selecionar-profs" type="checkbox" style="accent-color:#27ae60"> Selecionar professores
+            </label>
+            <div id="rf-export-lista-profs" style="display:none;max-height:105px;overflow:auto;padding:5px 7px;background:#0f1c29;border:1px solid #3d5a73;border-radius:5px;font-size:10px"></div>
+          </div>
+
+          <label style="display:block;font-size:11px;margin-bottom:4px;color:#dce6ed">Categorias</label>
+          <div id="rf-export-categorias" style="margin-bottom:7px"></div>
+
+          <div style="border-top:1px solid #3d5a73;padding-top:7px;margin-top:5px">
+            <div style="font-size:10px;color:#dce6ed;font-weight:600;margin-bottom:4px">Faixa de horário</div>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:10px;margin-right:8px"><input id="rf-horario-todos" type="checkbox" checked> Todos</label>
+            <div id="rf-horarios-faixas" style="display:none">
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:10px;margin-right:7px"><input class="rf-export-periodo" type="checkbox" value="manha"> Manhã (06–12h)</label>
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:10px;margin-right:7px"><input class="rf-export-periodo" type="checkbox" value="tarde"> Tarde (13–17h)</label>
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:10px"><input class="rf-export-periodo" type="checkbox" value="noite"> Noite (18–22h)</label>
+            </div>
+          </div>
+
+          <div style="border-top:1px solid #3d5a73;padding-top:7px;margin-top:7px">
+            <div style="font-size:10px;color:#dce6ed;font-weight:600;margin-bottom:4px">Tipo de quadra</div>
+            <label style="display:block;font-size:10px;margin:3px 0"><input type="radio" name="rf-export-quadra" value="todas" checked> Todo tipo de quadra</label>
+            <label style="display:block;font-size:10px;margin:3px 0"><input type="radio" name="rf-export-quadra" value="coberta"> Apenas cobertas (01, 02 e 04)</label>
+            <label style="display:block;font-size:10px;margin:3px 0"><input type="radio" name="rf-export-quadra" value="descoberta"> Apenas descobertas (03 e 05)</label>
+          </div>
+
+          <div style="font-size:10px;color:#b8c7d1;margin:9px 0 4px">Início da busca: <strong id="rf-export-data-inicio"></strong></div>
+          <div style="font-size:10px;color:#dce6ed;margin-bottom:4px">Buscar até <strong id="rf-export-data-fim-label"></strong></div>
+          <button id="rf-export-cal-toggle" type="button" style="width:100%;box-sizing:border-box;text-align:left;background:#0f1c29;color:#ecf0f1;border:1px solid #3d5a73;border-radius:6px;padding:7px;font-size:10px;margin:2px 0 6px;cursor:pointer">📅 Alterar data final</button>
+          <div id="rf-export-calendario" style="display:none;box-sizing:border-box;width:100%;max-width:100%;overflow:hidden;background:#0f1c29;border:1px solid #3d5a73;border-radius:7px;padding:7px;margin-bottom:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:7px">
+              <button id="rf-cal-anterior" type="button" style="background:#26394b;color:#fff;border:1px solid #3d5a73;border-radius:5px;padding:3px 8px">‹</button>
+              <strong id="rf-cal-mes" style="font-size:11px"></strong>
+              <button id="rf-cal-proximo" type="button" style="background:#26394b;color:#fff;border:1px solid #3d5a73;border-radius:5px;padding:3px 8px">›</button>
+            </div>
+            <div id="rf-cal-dias" style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:2px;text-align:center;width:100%;box-sizing:border-box"></div>
+            <div style="font-size:9px;color:#aab9c4;margin-top:6px">🔵 Data final selecionada · 🔴 Fora do período permitido</div>
+          </div>
+          <div id="rf-export-vaga-info" style="font-size:10px;color:#aab9c4;margin-bottom:8px"></div>
+
+          <div id="rf-export-progresso-wrap" style="display:none;margin:8px 0 7px;padding:7px;background:#0f1c29;border:1px solid #3d5a73;border-radius:6px;box-sizing:border-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;font-size:10px"><strong>Consultando turmas...</strong><strong id="rf-export-progresso-percentual">0%</strong></div>
+            <div style="width:100%;height:8px;background:#26394b;border-radius:10px;overflow:hidden"><div id="rf-export-progresso-barra" style="width:0%;height:100%;background:#20a464;border-radius:10px;transition:width .2s ease"></div></div>
+            <div id="rf-export-progresso-contador" style="font-size:9px;color:#aab9c4;margin-top:5px">0 dias consultados</div>
+          </div>
+          <button id="rf-btn-exportar-buscar" type="button" style="width:100%;padding:8px;background:#27ae60;border:none;color:white;border-radius:6px;cursor:pointer;font-size:11px;font-weight:bold">🔎 Buscar turmas</button>
+          <div id="rf-export-status" style="font-size:10px;line-height:1.4;margin-top:7px;color:#95a5a6;overflow-wrap:anywhere"></div>
+          <textarea id="rf-export-resultado" readonly placeholder="O resultado da busca aparecerá aqui..." style="display:none;width:100%;height:190px;box-sizing:border-box;margin-top:8px;padding:7px;background:#0f1c29;color:#ecf0f1;border:1px solid #3d5a73;border-radius:6px;font-size:10px;font-family:monospace;resize:vertical"></textarea>
+          <button id="rf-btn-exportar-copiar" type="button" style="display:none;width:100%;padding:7px;margin-top:6px;background:#16a085;border:none;color:white;border-radius:6px;cursor:pointer;font-size:11px;font-weight:bold">📋 Copiar resultado</button>
+        </div>
+
         <div style="font-size:11px;font-weight:600;text-transform:uppercase;color:#95a5a6;margin-bottom:8px;letter-spacing:.5px">Relatório de Presença</div>
 
         <div style="display:flex;gap:6px;margin-bottom:8px">
@@ -1063,6 +1694,8 @@
     // ─── Títulos das categorias em branco ────────────────────────
     document.getElementById('rf-titulo-adultas').style.color = '#ffffff';
     document.getElementById('rf-titulo-kids').style.color = '#ffffff';
+
+    criarControlesExportacao();
 
     // ─── Criar pílulas de categoria via DOM ──────────────────────
     function criarPilulas(containerId, categorias) {
